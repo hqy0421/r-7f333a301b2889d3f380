@@ -13,6 +13,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -58,6 +59,16 @@ func WithAttemptTimeoutContext(f AttemptTimeoutContext) Option {
 	}
 }
 
+// WithDrainTimeout sets the grace period granted to in-flight streams of a
+// retired route before they receive an explicit close signal.
+func WithDrainTimeout(d time.Duration) Option {
+	return func(p *Proxy) {
+		if d > 0 {
+			p.drainTimeout = d
+		}
+	}
+}
+
 // AttemptTimeoutContext is a function type that prepares a context with timeout for an HTTP request.
 type AttemptTimeoutContext func(ctx context.Context, req *http.Request, timeout time.Duration) (context.Context, context.CancelFunc)
 
@@ -70,6 +81,15 @@ type Proxy struct {
 	notFoundHandler              http.Handler
 	methodNotAllowedHandler      http.Handler
 	prepareAttemptTimeoutContext AttemptTimeoutContext
+	// drainTimeout is the per-route grace period for in-flight streams of a
+	// retired route. Each route counts it down independently.
+	drainTimeout time.Duration
+	// updateMu serializes router updates so concurrent notifications cannot
+	// swap the table or retire the same generation more than once.
+	updateMu sync.Mutex
+	// configDigest is the digest of the gateway config currently served.
+	// It makes repeated notifications of the same generation a no-op.
+	configDigest atomic.Value
 }
 
 // New is new a gateway proxy.
@@ -80,6 +100,7 @@ func New(clientFactory client.Factory, middlewareFactory middleware.FactoryV2, o
 		prepareAttemptTimeoutContext: defaultAttemptTimeoutContext,
 		notFoundHandler:              http.HandlerFunc(notFoundHandler),
 		methodNotAllowedHandler:      http.HandlerFunc(methodNotAllowedHandler),
+		drainTimeout:                 defaultDrainTimeout,
 	}
 	for _, opt := range opts {
 		opt(p)
@@ -298,21 +319,87 @@ func (p *Proxy) buildEndpoint(buildCtx *client.BuildContext, e *config.Endpoint,
 }
 
 // Update updates service endpoint.
+//
+// Routes are handed over individually instead of replacing the whole table:
+// unchanged route entries are reused and keep serving in-flight streams,
+// changed or removed entries are drained on their own deadline after the new
+// router has been swapped in. Any build failure happens before the swap, so a
+// failed update never starts draining the currently served generation.
 func (p *Proxy) Update(buildContext *client.BuildContext, c *config.Gateway) (retError error) {
-	router := mux.NewRouter(http.HandlerFunc(notFoundHandler), http.HandlerFunc(methodNotAllowedHandler))
+	p.updateMu.Lock()
+	defer p.updateMu.Unlock()
+
+	digest := gatewayDigest(c)
+	if last, ok := p.configDigest.Load().(string); ok && last != "" && last == digest {
+		log.Infof("skip router update: config generation is unchanged: %s", digest)
+		return nil
+	}
+
+	newRouter := mux.NewRouter(http.HandlerFunc(notFoundHandler), http.HandlerFunc(methodNotAllowedHandler))
+	oldRouter, _ := p.router.Load().(router.Router)
+
+	// Track which old entries have been carried over so that the remaining
+	// ones can be drained once the new router is live.
+	retired := make([]router.RouteEntry, 0)
+	// Claimed old entries, keyed by identity, so that an old entry can be
+	// reused at most once even if the new config repeats the same route key.
+	claimed := make(map[router.RouteEntry]struct{})
+
 	for _, e := range c.Endpoints {
+		key := routeKey(e)
+		generation := endpointGeneration(e, c.Middlewares, c.TlsStore)
+		drainTimeout := p.routeDrainTimeout(e)
+
+		if oldRouter != nil {
+			if oldEntry, ok := oldRouter.Entry(key); ok {
+				if _, taken := claimed[oldEntry]; !taken && oldEntry.Meta().Generation == generation {
+					// The route is untouched: reuse the entry (and its backend
+					// resources) so in-flight and new streams keep flowing.
+					if err := newRouter.Reuse(oldEntry); err != nil {
+						return err
+					}
+					claimed[oldEntry] = struct{}{}
+					log.Infof("reuse endpoint: [%s] %s %s", e.Protocol, e.Method, e.Path)
+					continue
+				}
+			}
+		}
+
 		handler, closer, err := p.buildEndpoint(buildContext, e, c.Middlewares)
 		if err != nil {
 			return err
 		}
 		defer closeOnError(closer, &retError)
-		if err = router.Handle(e.Path, e.Method, e.Host, handler, closer); err != nil {
+		meta := router.RouteMeta{
+			Key:          key,
+			Generation:   generation,
+			DrainTimeout: drainTimeout,
+		}
+		if err = newRouter.HandleRoute(meta, e.Path, e.Method, e.Host, handler, closer); err != nil {
 			return err
 		}
 		log.Infof("build endpoint: [%s] %s %s", e.Protocol, e.Method, e.Path)
 	}
-	old := p.router.Swap(router)
-	tryCloseRouter(old)
+
+	if oldRouter != nil {
+		for _, oldEntry := range oldRouter.Entries() {
+			if _, ok := claimed[oldEntry]; ok {
+				continue
+			}
+			retired = append(retired, oldEntry)
+		}
+	}
+
+	// Swap first: only the active table admits new streams, retired entries
+	// are reachable solely by the streams already in flight on them.
+	p.router.Swap(newRouter)
+	p.configDigest.Store(digest)
+
+	// Each retired route drains independently on its own deadline. Drain is
+	// idempotent, so a duplicate notification can never start a second close.
+	for _, entry := range retired {
+		entry.Drain(entry.Meta().DrainTimeout)
+	}
 	return nil
 }
 
@@ -361,20 +448,6 @@ func closeOnError(closer io.Closer, err *error) {
 	closer.Close()
 }
 
-func tryCloseRouter(in interface{}) {
-	if in == nil {
-		return
-	}
-	r, ok := in.(router.Router)
-	if !ok {
-		return
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-		defer cancel()
-		r.SyncClose(ctx)
-	}()
-}
 func splitRetryMetricsHandler(observer Observer) (
 	func(http.ResponseWriter, *http.Request, int), func(http.ResponseWriter, *http.Request, int, error), func(http.ResponseWriter, *http.Request, int)) {
 	// success marks a successful retry attempt

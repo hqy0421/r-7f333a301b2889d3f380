@@ -2,6 +2,7 @@ package mux
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -14,6 +15,12 @@ import (
 	"github.com/go-kratos/kratos/v2/log"
 	"github.com/gorilla/mux"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+var (
+	// errIncompatibleRouteEntry is returned when Reuse receives an entry that
+	// was not created by this mux package.
+	errIncompatibleRouteEntry = errors.New("incompatible route entry")
 )
 
 var EnableStrictSlash = parseBool(os.Getenv("ENABLE_STRICT_SLASH"), false)
@@ -29,12 +36,12 @@ func parseBool(in string, defV bool) bool {
 	return v
 }
 
-var _ = new(router.Router)
+var _ router.Router = (*muxRouter)(nil)
 
 type muxRouter struct {
 	*mux.Router
-	wg        *sync.WaitGroup
-	allCloser []io.Closer
+	mu      sync.RWMutex
+	entries []*routeEntry
 }
 
 func ProtectedHandler(h http.Handler) http.Handler {
@@ -50,8 +57,8 @@ func ProtectedHandler(h http.Handler) http.Handler {
 // NewRouter new a mux router.
 func NewRouter(notFoundHandler, methodNotAllowedHandler http.Handler) router.Router {
 	r := &muxRouter{
-		Router: mux.NewRouter().StrictSlash(EnableStrictSlash),
-		wg:     &sync.WaitGroup{},
+		Router:  mux.NewRouter().StrictSlash(EnableStrictSlash),
+		entries: make([]*routeEntry, 0),
 	}
 	r.Router.Handle("/metrics", ProtectedHandler(promhttp.Handler()))
 	r.Router.NotFoundHandler = notFoundHandler
@@ -77,61 +84,92 @@ func cleanPath(p string) string {
 }
 
 func (r *muxRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	r.wg.Add(1)
-	defer r.wg.Done()
 	req.URL.Path = cleanPath(req.URL.Path)
 	r.Router.ServeHTTP(w, req)
 }
 
-func (r *muxRouter) Handle(pattern, method, host string, handler http.Handler, closer io.Closer) error {
-	next := r.Router.NewRoute().Handler(handler)
-	if host != "" {
-		next = next.Host(host)
+func registerRoute(rm *mux.Router, entry *routeEntry) error {
+	next := rm.NewRoute().Handler(entry)
+	if entry.host != "" {
+		next = next.Host(entry.host)
 	}
-	if strings.HasSuffix(pattern, "*") {
+	if entry.prefix {
 		// /api/echo/*
-		next = next.PathPrefix(strings.TrimRight(pattern, "*"))
+		next = next.PathPrefix(strings.TrimRight(entry.pattern, "*"))
 	} else {
 		// /api/echo/hello
 		// /api/echo/[a-z]+
 		// /api/echo/{name}
-		next = next.Path(pattern)
+		next = next.Path(entry.pattern)
 	}
-	if method != "" && method != "*" {
-		next = next.Methods(method, http.MethodOptions)
+	if entry.method != "" && entry.method != "*" {
+		next = next.Methods(entry.method, http.MethodOptions)
 	}
-	if err := next.GetError(); err != nil {
+	return next.GetError()
+}
+
+func (r *muxRouter) HandleRoute(meta router.RouteMeta, pattern, method, host string, handler http.Handler, closer io.Closer) error {
+	entry := newRouteEntry(meta, pattern, method, host, handler, closer)
+	if err := registerRoute(r.Router, entry); err != nil {
 		return err
 	}
-	r.allCloser = append(r.allCloser, closer)
+	r.mu.Lock()
+	r.entries = append(r.entries, entry)
+	r.mu.Unlock()
 	return nil
 }
 
-func (r *muxRouter) SyncClose(ctx context.Context) error {
-	if timeout := waitTimeout(ctx, r.wg); timeout {
-		log.Warnf("Time out to wait all requests complete, processing force close")
+func (r *muxRouter) Reuse(entry router.RouteEntry) error {
+	re, ok := entry.(*routeEntry)
+	if !ok {
+		return errIncompatibleRouteEntry
 	}
-	for _, closer := range r.allCloser {
-		if err := closer.Close(); err != nil {
-			log.Errorf("Failed to execute close function: %+v", err)
-			continue
+	if err := registerRoute(r.Router, re); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.entries = append(r.entries, re)
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *muxRouter) Entry(key string) (router.RouteEntry, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, entry := range r.entries {
+		if entry.meta.Key == key {
+			return entry, true
+		}
+	}
+	return nil, false
+}
+
+func (r *muxRouter) Entries() []router.RouteEntry {
+	r.mu.RLock()
+	out := make([]router.RouteEntry, len(r.entries))
+	for i, entry := range r.entries {
+		out[i] = entry
+	}
+	r.mu.RUnlock()
+	return out
+}
+
+// SyncClose drains every route entry with its own deadline and waits for them
+// to finish releasing backend resources, bounded by ctx.
+func (r *muxRouter) SyncClose(ctx context.Context) error {
+	entries := r.Entries()
+	for _, entry := range entries {
+		entry.Drain(entry.Meta().DrainTimeout)
+	}
+	for _, entry := range entries {
+		select {
+		case <-entry.Done():
+		case <-ctx.Done():
+			log.Warnf("Timeout waiting route %s to drain: %+v", entry.Meta().Key, ctx.Err())
+			return ctx.Err()
 		}
 	}
 	return nil
-}
-
-func waitTimeout(ctx context.Context, wg *sync.WaitGroup) bool {
-	c := make(chan struct{})
-	go func() {
-		defer close(c)
-		wg.Wait()
-	}()
-	select {
-	case <-c:
-		return false // completed normally
-	case <-ctx.Done():
-		return true // timed out
-	}
 }
 
 type RouterInspect struct {
